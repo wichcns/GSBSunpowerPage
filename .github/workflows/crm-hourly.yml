@@ -1,0 +1,51 @@
+name: Hourly CRM sync
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+permissions:
+  id-token: write
+concurrency:
+  group: crm-hourly
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.repository == 'wichcns/GSBSunpowerPage' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Trigger server-side sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          http = urllib.request.build_opener(NoRedirect)
+          for attempt in range(60):
+              token_req = urllib.request.Request(
+                  os.environ['ACTIONS_ID_TOKEN_REQUEST_URL'] + '&audience=gsbsunpower-crm-hourly',
+                  headers={'Authorization': 'Bearer ' + os.environ['ACTIONS_ID_TOKEN_REQUEST_TOKEN']})
+              with http.open(token_req, timeout=20) as r:
+                  token = json.load(r)['value']
+              req = urllib.request.Request('https://gsbsunpower.com/crm/scheduled-sync', data=b'',
+                  headers={'X-Workflow-Token': token, 'Accept':'application/json'})
+              try:
+                  with http.open(req, timeout=95) as r:
+                      if r.status == 204:
+                          print('Sync complete')
+                          break
+                      if r.status != 202:
+                          raise SystemExit('Unexpected response')
+              except urllib.error.HTTPError as e:
+                  if e.code not in (429,502,503,504) or attempt >= 35:
+                      raise SystemExit('Server status %d' % e.code)
+              except (TimeoutError, urllib.error.URLError):
+                  if attempt >= 35:
+                      raise
+              time.sleep(12)
+          else:
+              raise SystemExit('Processing incomplete')
+          PY
